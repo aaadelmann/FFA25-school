@@ -359,8 +359,10 @@ def execute(path, execution, timeout=2400):
     if (path/'run.log').exists(): raise FileExistsError('Use a fresh run directory; run.log exists')
     env = _execution_env()
     name = 'ffa-school-run-'+uuid.uuid4().hex[:12] if execution['backend'] == 'docker' else None
-    command = execution_command(path, execution, container_name=name)
     manifest = json.loads((path/'manifest.json').read_text())
+    # OPALX 1.2 prints COF optics at level 4 and solver diagnostics at level 5.
+    arguments = ['--info', '5', 'school.in'] if manifest.get('settings', {}).get('kind') == 'COF' else None
+    command = execution_command(path, execution, arguments=arguments, container_name=name)
     manifest.update(command=command, ranks=1, execution=execution)
     (path/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
     print(f"Running {path.name} with {execution['backend']} on 1 rank; log: {path / 'run.log'}", flush=True)
@@ -381,24 +383,56 @@ def execute(path, execution, timeout=2400):
 def read_cof(case, path):
     path = Path(path)
     result = json.loads((path/'orbit.json').read_text())
+    if 'schema' in result:
+        if result['schema'] != 'opalx.closed_orbits' or result.get('schema_version') != 1:
+            raise RuntimeError('Unsupported COF JSON schema')
+        orbits = result.get('orbits', [])
+        if len(orbits) != 1:
+            raise RuntimeError('Expected one closed orbit in the School COF output')
+        orbit = orbits[0]
+        solution, solver, optics = orbit['solution'], orbit['solver'], orbit['optics']
+        launch = solution['launch']
+        tunes = optics.get('full_tunes') or {}
+        # Keep the notebook-facing result shared with the older flat format.
+        result = dict(
+            converged=solver['status'] == 'converged',
+            dt_s=solver['dt_s'],
+            energy_MeV=orbit['reference']['kinetic_energy_MeV'],
+            coordinates=solution['section_coordinates'],
+            residual=solution['closure_residual'],
+            position_m=launch['position_m'],
+            momentum_mc=launch['momentum_mc'],
+            time_s=launch['time_s'],
+            stability=optics['stability'],
+            full_tunes=dict(horizontal=tunes['horizontal_radial'], vertical=tunes['vertical'])
+                if tunes.get('status') == 'available' else None,
+            full_tunes_diagnostic=tunes.get('diagnostic', 'inspect DT/FDSTEP and run.log'),
+        )
     if not result.get('converged'): raise RuntimeError('COF did not converge')
     if not result.get('full_tunes') or result.get('stability') != 'STABLE':
         raise RuntimeError('Native full tunes unavailable: '+result.get('full_tunes_diagnostic',
                            'use a build with native full tunes; inspect DT/FDSTEP and run.log'))
-    if abs(result['energy_MeV']-case.energy_MeV) > 1e-8:
+    energy = result['energy_MeV']
+    if not math.isfinite(energy) or abs(energy-case.energy_MeV) > 1e-8:
         raise RuntimeError('COF energy does not match this exercise')
-    residual = np.asarray(result['residual'])
+    for plane in ('horizontal', 'vertical'):
+        tune = result['full_tunes'].get(plane)
+        if tune is None or not math.isfinite(tune):
+            raise RuntimeError(f'Invalid native full tune for the {plane} plane')
+    for field, size in (('coordinates', 4), ('residual', 4), ('position_m', 3), ('momentum_mc', 3)):
+        values = np.asarray(result[field], dtype=float)
+        if values.shape != (size,) or not np.isfinite(values).all():
+            raise RuntimeError(f'Expected {size} finite values for {field}')
+    residual = np.asarray(result['residual'], dtype=float)
     c = input_constants((path/'school.in').read_text())
     if max(abs(residual[[0,2]])) > c['COF_XTOL'] or max(abs(residual[[1,3]])) > c['COF_PTOL']:
         raise RuntimeError('Closed-orbit residual exceeds configured tolerances')
-    for field in ['coordinates', 'position_m', 'momentum_mc']:
-        if not np.isfinite(result[field]).all(): raise RuntimeError(f'Nonfinite {field}')
     return result
 
 
 def native_report(path):
     prefixes = ('Status=', 'Coordinates (', 'Residual:', 'One-turn eigenanalysis:',
-                'Mode ', 'Full tunes ', 'Phase samples=')
+                'Mode ', 'Full tunes ', 'nur=', 'nuy=', 'Phase samples=')
     return '\n'.join(line for line in (Path(path)/'run.log').read_text().splitlines()
                      if any(prefix in line for prefix in prefixes))
 
